@@ -23,7 +23,8 @@ module "gateway" {
 
   account_id = "0123456789abcdef0123456789abcdef"
 
-  # One policy per builder, so the per-type action and selector checks all run.
+  # At least one policy per builder, so the per-type action and selector checks
+  # all run.
   # Precedences are unique account-wide, as Cloudflare requires.
   policies = [
     {
@@ -76,6 +77,54 @@ module "gateway" {
       precedence = 50
       match = {
         application_type_ids = [16]
+      }
+    },
+    {
+      # An internal domain answered by private DNS servers reached through a
+      # tunnel or mesh, rather than by Gateway's public resolution.
+      name       = "Resolve internal domain privately"
+      type       = "resolver"
+      action     = "resolve"
+      precedence = 60
+      match = {
+        domains = ["corp.example"]
+      }
+      settings = {
+        dns_resolvers = {
+          ipv4 = [
+            { ip = "10.0.0.53", route_through_private_network = true },
+            { ip = "10.0.1.53", route_through_private_network = true },
+          ]
+        }
+      }
+    },
+    {
+      # Traffic to a provider that allow-lists source addresses leaves from the
+      # account's dedicated egress IPs. Documentation ranges stand in for them.
+      name       = "Egress via dedicated IPs to allow-listed provider"
+      type       = "egress"
+      action     = "egress"
+      precedence = 70
+      match = {
+        destination_ip_cidrs = ["198.51.100.0/24"]
+      }
+      settings = {
+        egress = {
+          ipv4          = "203.0.113.10"
+          ipv6          = "2001:db8:1:2::/64"
+          ipv4_fallback = "203.0.113.20"
+        }
+      }
+    },
+    {
+      # The catch-all Cloudflare advises before dedicated IPs are assigned:
+      # everything else keeps the default shared egress addresses.
+      name       = "Default egress for all other traffic"
+      type       = "egress"
+      action     = "egress"
+      precedence = 80
+      match = {
+        protocols = ["tcp", "udp", "icmp"]
       }
     },
   ]

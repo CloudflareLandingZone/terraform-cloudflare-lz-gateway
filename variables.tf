@@ -111,12 +111,38 @@ variable "policies" {
       insecure_disable_dnssec_validation = optional(bool)
       ip_categories                      = optional(bool)
       ignore_cname_category_matches      = optional(bool)
+
+      dns_resolvers = optional(object({
+        ipv4 = optional(list(object({
+          ip                            = string
+          port                          = optional(number)
+          route_through_private_network = optional(bool)
+          vnet_id                       = optional(string)
+        })), [])
+        ipv6 = optional(list(object({
+          ip                            = string
+          port                          = optional(number)
+          route_through_private_network = optional(bool)
+          vnet_id                       = optional(string)
+        })), [])
+      }))
+      resolve_dns_through_cloudflare = optional(bool)
+      resolve_dns_internally = optional(object({
+        view_id  = string
+        fallback = optional(string)
+      }))
+
+      egress = optional(object({
+        ipv4          = string
+        ipv6          = string
+        ipv4_fallback = string
+      }))
     }), {})
   }))
   default     = []
   description = <<-EOT
     Gateway policies: the corporate egress filter. Each entry becomes one
-    cloudflare_zero_trust_gateway_policy, and the three policy types are three
+    cloudflare_zero_trust_gateway_policy, and the five policy types are five
     separate enforcement pipelines rather than one ordered list.
 
       - name              : display name in the Zero Trust dashboard, and this
@@ -124,7 +150,7 @@ variable "policies" {
                             Renaming destroys and recreates the policy, which is
                             harmless for a block and briefly opens a hole for an
                             allow.
-      - type              : "dns", "network" or "http".
+      - type              : "dns", "network", "http", "resolver" or "egress".
                               dns     - resolved before a connection exists. Cheapest
                                         to enforce, and blind to anything past the
                                         hostname.
@@ -133,6 +159,18 @@ variable "policies" {
                                         payload.
                               http    - the decrypted L7 request. The only place a
                                         DLP profile, an upload or a URL can be seen.
+                              resolver - which upstream answers a DNS query.
+                                        Runs between the query and response
+                                        phases of the dns policies, so it
+                                        filters nothing: it routes, for example
+                                        an internal domain to private DNS
+                                        servers reached over a tunnel.
+                              egress  - which public IP proxied traffic
+                                        leaves Cloudflare from. Runs after
+                                        DNS and before network, and filters
+                                        nothing: it picks a source address,
+                                        for example a dedicated egress IP a
+                                        SaaS provider has allow-listed.
       - action            : what Gateway does with a match. Valid values differ per
                             type - see the table below.
       - precedence        : evaluation order within this policy's type. Lower runs
@@ -155,10 +193,12 @@ variable "policies" {
 
     Actions, by type:
 
-      dns     : allow, block, override, safesearch, ytrestricted
-      network : allow, block, l4_override
-      http    : allow, block, off, on, scan, noscan, isolate, noisolate,
-                quarantine, redirect
+      dns      : allow, block, override, safesearch, ytrestricted
+      network  : allow, block, l4_override
+      http     : allow, block, off, on, scan, noscan, isolate, noisolate,
+                 quarantine, redirect
+      resolver : resolve
+      egress   : egress
 
     "off" is Do Not Inspect: the connection is passed through without TLS
     decryption. It is how a Microsoft 365 bypass is expressed, and it is also how
@@ -175,8 +215,9 @@ variable "policies" {
     Destination terms - alternative ways of naming the same thing, so any one of
     them matching is enough:
 
-      domains               - the domain and every subdomain of it. dns and http only
-      hosts                 - one exact hostname. dns and http only
+      domains               - the domain and every subdomain of it. dns, http,
+                              resolver and egress
+      hosts                 - one exact hostname. dns, http, resolver and egress
       sni_domains           - the same, read from the TLS SNI. network only
       sni_hosts             - one exact SNI. network only
       application_ids       - Cloudflare application IDs. One application covers every
@@ -193,7 +234,9 @@ variable "policies" {
       security_category_ids - Cloudflare security category IDs, e.g. malware and
                               phishing
       destination_ip_cidrs  - destination ranges. On a dns policy this is the
-                              RESOLVED address, evaluated after the answer comes back
+                              RESOLVED address, evaluated after the answer comes
+                              back, so a resolver policy, which runs before
+                              there is an answer, has no such field
 
     Gateway list references - destination terms too, each list its own term. A
     list is matched as `in $<list uuid>`, so its contents can change without
@@ -213,14 +256,14 @@ variable "policies" {
       source_ip_cidrs       - where the request came from
       source_ip_list_ids    - IP lists of source ranges. OR'd with source_ip_cidrs,
                               since both name the same thing
-      destination_ports     - network only
-      protocols             - network only. "tcp", "udp" or "icmp"
+      destination_ports     - network and egress
+      protocols             - network and egress. "tcp", "udp" or "icmp"
       http_methods          - http only
       dlp_profile_ids       - http only. Data Loss Prevention profile UUIDs. A match
                               means the request body contained something the profile
                               describes
-      dns_location_ids      - dns only. Gateway DNS location UUIDs: the query
-                              arrived through one of these locations
+      dns_location_ids      - dns and resolver. Gateway DNS location UUIDs: the
+                              query arrived through one of these locations
       upload_file_types     - http only. OR'd with download_file_types, because one
                               request is one direction
       download_file_types   - http only
@@ -236,7 +279,24 @@ variable "policies" {
       user_email_list_ids (EMAIL lists, matched as `identity.email in $<uuid>`)
 
     `device_posture_check_ids` restricts to devices that PASSED the named WARP
-    posture checks.
+    posture checks. Resolver policies cannot match on posture checks; device
+    attributes (device.os.type and the like) go in identity_expression instead.
+
+    Resolver policies take domains, hosts, content and security categories,
+    source_ip_cidrs and dns_location_ids. Applications and Gateway list
+    references are not documented for them, so the module reports those rather
+    than sending them.
+
+    Egress policies are evaluated at L4 against proxied traffic. They take
+    destination_ip_cidrs, source_ip_cidrs, destination_ports, protocols, the
+    IP lists, identity and device posture. domains, hosts, application_ids,
+    content_category_ids and the domain and host lists are host selectors:
+    Cloudflare matches them only with settings.host_selector.enabled on, and
+    the module refuses them while that setting is managed here as off. Host
+    selectors need devices in Traffic and DNS mode, and a DNS location on the
+    account turns them off. A policy that should catch everything is written
+    as protocols = ["tcp", "udp", "icmp"], the dashboard's own catch-all.
+    Egress policies take no schedule or expiration.
 
     ESCAPE HATCHES
 
@@ -266,6 +326,35 @@ variable "policies" {
       insecure_disable_dnssec_validation - dns
       ip_categories                      - apply category filtering to IP literals. dns
       ignore_cname_category_matches      - dns
+      dns_resolvers                      - resolver. Up to 10 ipv4 and 10 ipv6
+                                           upstreams, each { ip, port,
+                                           route_through_private_network,
+                                           vnet_id }. A private address needs
+                                           route_through_private_network = true;
+                                           vnet_id defaults to the account's
+                                           default virtual network
+      resolve_dns_through_cloudflare     - resolver. Send matches to 1.1.1.1
+      resolve_dns_internally             - resolver. { view_id, fallback } for
+                                           Cloudflare's internal DNS service
+      egress                             - egress. { ipv4, ipv6, ipv4_fallback }:
+                                           the dedicated IPv4 address, the
+                                           dedicated IPv6 range (CIDR) and the
+                                           IPv4 address used when the primary's
+                                           data centre is unavailable
+
+    A resolve policy needs exactly one of the three resolver settings. The
+    device's Local Domain Fallback runs before Gateway, so a domain listed there
+    never reaches a resolver policy.
+
+    An egress policy with no settings.egress uses Cloudflare's default shared
+    egress addresses. One with settings.egress uses the dedicated addresses
+    named. Each dedicated IP lives in one data centre, so ipv4_fallback is
+    required: a dedicated IPv4 in a different data centre, or "0.0.0.0" to
+    fall back to default egress from the location closest to the user. Once an account has dedicated IPs,
+    traffic matching no egress policy leaves from the nearest dedicated IP.
+    Cloudflare advises a default-egress catch-all before the IPs are assigned,
+    so traffic keeps its current addresses while geolocation databases catch
+    up with the new ones.
 
     payload_log_enabled writes the fragment of the request that triggered the DLP
     match into Cloudflare's logs. That fragment is, by definition, the sensitive
@@ -277,8 +366,8 @@ variable "policies" {
 
     Gateway lists, DLP profiles and DNS locations are separate modules
     (zerotrust_list, dlp_profile, dns_location); this one takes their IDs. Also
-    not managed: proxy endpoints, browser isolation controls, header injection,
-    egress policies and resolver policies. A DLP profile created elsewhere is
+    not managed: proxy endpoints, browser isolation controls and header
+    injection. A DLP profile created elsewhere is
     still referenced by ID, because Cloudflare exposes no data source that
     resolves one by name.
   EOT
@@ -296,8 +385,8 @@ variable "policies" {
   }
 
   validation {
-    condition     = alltrue([for policy in var.policies : contains(["dns", "network", "http"], policy.type)])
-    error_message = "Each policies[*].type must be \"dns\", \"network\" or \"http\". Egress and resolver policies are separate Gateway builders with their own actions and are not managed by this module."
+    condition     = alltrue([for policy in var.policies : contains(["dns", "network", "http", "resolver", "egress"], policy.type)])
+    error_message = "Each policies[*].type must be \"dns\", \"network\", \"http\", \"resolver\" or \"egress\"."
   }
 
   # Inlined rather than held in a local: variable validation cannot reference
@@ -307,10 +396,10 @@ variable "policies" {
       for policy in var.policies : contains([
         "allow", "block", "off", "on", "scan", "noscan", "isolate", "noisolate",
         "quarantine", "redirect", "override", "safesearch", "ytrestricted",
-        "l4_override",
+        "l4_override", "resolve", "egress",
       ], policy.action)
     ])
-    error_message = "Each policies[*].action must be one of allow, block, off, on, scan, noscan, isolate, noisolate, quarantine, redirect, override, safesearch, ytrestricted, l4_override. Which of them is legal depends on the policy type, which is checked separately. \"audit_ssh\" is deprecated by Cloudflare and rejected by the provider."
+    error_message = "Each policies[*].action must be one of allow, block, off, on, scan, noscan, isolate, noisolate, quarantine, redirect, override, safesearch, ytrestricted, l4_override, resolve, egress. Which of them is legal depends on the policy type, which is checked separately. \"audit_ssh\" is deprecated by Cloudflare and rejected by the provider."
   }
 
   validation {
@@ -479,6 +568,65 @@ variable "policies" {
       ]
     ]))
     error_message = "Each policies[*].settings.quarantine_file_types entry must be one Cloudflare's file sandbox accepts: exe, pdf, doc, docm, docx, rtf, ppt, pptx, xls, xlsm, xlsx, zip, rar. This is a shorter list than the file types a policy can MATCH on - use match.download_file_types to select the traffic, and quarantine only what the sandbox can detonate."
+  }
+
+  # Cloudflare's per-policy ceiling. Above it the API rejects the rule at apply.
+  validation {
+    condition = alltrue([
+      for policy in var.policies :
+      length(try(policy.settings.dns_resolvers.ipv4, [])) <= 10 && length(try(policy.settings.dns_resolvers.ipv6, [])) <= 10
+    ])
+    error_message = "policies[*].settings.dns_resolvers takes at most 10 ipv4 and 10 ipv6 resolvers per policy."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for policy in var.policies : concat(
+        [for r in try(policy.settings.dns_resolvers.ipv4, []) : can(cidrhost("${trimspace(r.ip)}/32", 0)) && !strcontains(r.ip, ":")],
+        [for r in try(policy.settings.dns_resolvers.ipv6, []) : can(cidrhost("${trimspace(r.ip)}/128", 0)) && strcontains(r.ip, ":")],
+      )
+    ]))
+    error_message = "Each policies[*].settings.dns_resolvers entry must be a bare address of its family: an IPv4 address under ipv4 and an IPv6 address under ipv6, with no prefix length."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for policy in var.policies : [
+        for r in concat(try(policy.settings.dns_resolvers.ipv4, []), try(policy.settings.dns_resolvers.ipv6, [])) :
+        (r.port == null || try(r.port >= 1 && r.port <= 65535, false)) && (r.vnet_id == null || r.route_through_private_network == true)
+      ]
+    ]))
+    error_message = "Each policies[*].settings.dns_resolvers entry needs a port between 1 and 65535 when one is set, and route_through_private_network = true when it names a vnet_id. Cloudflare rejects a virtual network on a resolver it is told to reach over the internet."
+  }
+
+  validation {
+    condition = alltrue([
+      for policy in var.policies :
+      try(policy.settings.resolve_dns_internally.fallback, null) == null || contains(["none", "public_dns"], try(policy.settings.resolve_dns_internally.fallback, ""))
+    ])
+    error_message = "policies[*].settings.resolve_dns_internally.fallback must be \"none\" or \"public_dns\" when set."
+  }
+
+  validation {
+    condition = alltrue([
+      for policy in var.policies :
+      try(policy.settings.egress, null) == null || (
+        can(cidrhost("${trimspace(policy.settings.egress.ipv4)}/32", 0)) && !strcontains(policy.settings.egress.ipv4, ":") &&
+        can(cidrhost("${trimspace(policy.settings.egress.ipv4_fallback)}/32", 0)) && !strcontains(policy.settings.egress.ipv4_fallback, ":") &&
+        can(cidrhost(trimspace(policy.settings.egress.ipv6), 0)) && strcontains(policy.settings.egress.ipv6, ":")
+      )
+    ])
+    error_message = "Each policies[*].settings.egress needs ipv4 and ipv4_fallback as bare IPv4 addresses (ipv4_fallback may be \"0.0.0.0\") and ipv6 as the dedicated IPv6 range in CIDR form, for example \"2001:db8:1:2::/64\"."
+  }
+
+  # A fallback equal to the primary sits in the same data centre, so it gives no
+  # failover at all.
+  validation {
+    condition = alltrue([
+      for policy in var.policies :
+      try(policy.settings.egress, null) == null || try(trimspace(policy.settings.egress.ipv4) != trimspace(policy.settings.egress.ipv4_fallback), false)
+    ])
+    error_message = "policies[*].settings.egress.ipv4_fallback must differ from ipv4. Each dedicated egress IP is tied to one data centre, so the fallback must be an IP in another data centre, or \"0.0.0.0\" for default egress."
   }
 }
 
